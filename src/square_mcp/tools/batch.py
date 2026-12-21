@@ -135,3 +135,68 @@ def register(mcp, client_factory):
     async def square_batch_order_statuses(order_ids: IDs, location_id: ID) -> str:
         """Check states and timestamps for 1–10 visible orders at one location, excluding payment data."""
         return await run_tool(client_factory, lambda client: lookup(client, "orders", order_ids, location_id))
+
+    @read("catalog")
+    async def square_find_item_prefix(prefix: Term, catalog_cursor: Cursor = None, page: Depth = 0) -> str:
+        """Intersect a visible catalog page with a name-prefix search page (zero-based, up to page 4)."""
+        return await run_tool(client_factory, lambda c: search(c, prefix, catalog_cursor, page, True))
+
+    @read("catalog")
+    async def square_find_item_text(text: Term, catalog_cursor: Cursor = None, page: Depth = 0) -> str:
+        """Search a visible catalog page by name substring. Only direct name matches survive, not SKU or note matches."""
+        return await run_tool(client_factory, lambda c: search(c, text, catalog_cursor, page, False))
+
+
+Term = Annotated[StrictStr, Field(min_length=1, max_length=100)]
+Cursor = Annotated[StrictStr, Field(pattern=r"^[A-Za-z0-9_+/=-]{1,2048}$")] | None
+Depth = Annotated[int, Field(strict=True, ge=0, le=4)]
+
+
+def projected(payload, field, limit):
+    require(not payload.get("errors"))
+    rows = payload.get(field, [])
+    require(type(rows) is list and len(rows) <= limit)
+    keys = [item["id"] for item in rows]
+    require(all(type(k) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", k) for k in keys))
+    return extract("objects", rows, set(keys), None)
+
+
+async def search(client, term, catalog_cursor, page, prefix):
+    if not term.strip() or not term.isprintable():
+        raise SquareError(400, "invalid_argument", "Use printable text.", False)
+    try:
+        source = await client.get("/catalog/list", params={"types": "ITEM", "cursor": catalog_cursor})
+        known = projected(source, "objects", 1000)
+        matches = {}
+        for key, value in known.items():
+            label = value["name"].casefold()
+            if (label.startswith(term.casefold()) if prefix else term.casefold() in label):
+                matches[key] = value
+        if not matches:
+            return dumps({"items": [], "page": page})
+        if prefix:
+            path, field = "/catalog/search", "objects"
+            body = {"object_types": ["ITEM"], "limit": 100, "query": {
+                "prefix_query": {"attribute_name": "name", "attribute_prefix": term}
+            }}
+        else:
+            path, field = "/catalog/search-catalog-items", "items"
+            body = {"text_filter": term, "limit": 100}
+        seen = set()
+        for index in range(page + 1):
+            reply = await client.post(path, json_body=dict(body))
+            hits = projected(reply, field, 1000 if prefix else 100)
+            if index == page:
+                rows = [matches[key] for key in hits if key in matches and hits[key] == matches[key]]
+                return dumps({"items": rows, "page": page})
+            cursor = reply.get("cursor")
+            if not cursor:
+                return dumps({"items": [], "page": page})
+            require(type(cursor) is str and re.fullmatch(r"[A-Za-z0-9_+/=-]{1,2048}", cursor) and cursor not in seen)
+            seen.add(cursor)
+            body["cursor"] = cursor
+    except SquareError as exc:
+        code = "authentication_error" if exc.status_code in (401, 403) else "upstream_error"
+        raise SquareError(exc.status_code, code, "Catalog search failed.", False) from None
+    except Exception:
+        raise SquareError(502, "upstream_error", "Cannot verify the catalog page.", False) from None

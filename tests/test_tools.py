@@ -11,6 +11,7 @@ PROD_BASE = "https://connect.squareup.com/v2"
 SANDBOX_BASE = "https://connect.squareupsandbox.com/v2"
 
 EXPECTED_TOOL_NAMES = {
+    "square_find_item_prefix", "square_find_item_text",
     "square_batch_catalog_items", "square_batch_inventory_counts", "square_batch_order_statuses",
     "square_get_location",
     "square_list_locations",
@@ -57,7 +58,7 @@ async def test_tools_list_snapshot(mcp):
 
     names = {t.name for t in tools}
     assert names == EXPECTED_TOOL_NAMES
-    assert len(tools) == 16
+    assert len(tools) == 18
     for tool in tools:
         assert tool.description, f"{tool.name} is missing a description"
         assert len(tool.description) <= 500, f"{tool.name} description exceeds 500 chars"
