@@ -132,7 +132,7 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         return get_client_from_context(settings)
 
     # Register all tool modules.
-    from .tools import catalog, customers, inventory, locations, orders, payments, refunds, reviewed
+    from .tools import batch, catalog, customers, inventory, locations, orders, payments, refunds, reviewed
 
     locations.register(mcp, client_factory)
     customers.register(mcp, client_factory)
@@ -142,5 +142,6 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     inventory.register(mcp, client_factory)
     refunds.register(mcp, client_factory)
     reviewed.register(mcp, client_factory)
+    batch.register(mcp, client_factory)
 
     return mcp
