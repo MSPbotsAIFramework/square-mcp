@@ -116,7 +116,7 @@ class GatewayCredentialMiddleware:
             _gateway_environment_var.reset(env_ctx)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all tools."""
     # DNS-rebinding protection is disabled because the container runs behind
     # mcp-gateway on an internal Docker network and is never publicly exposed.
@@ -143,5 +143,18 @@ def create_mcp_server(settings: Settings) -> FastMCP:
     refunds.register(mcp, client_factory)
     reviewed.register(mcp, client_factory)
     batch.register(mcp, client_factory)
+
+    from .api_client import GeneratedClient
+    from .tools import generated
+
+    def generated_factory():
+        try:
+            client = client_factory()
+        except SquareError as e:  # keep the vendor envelope (e.g. invalid X-Square-Environment)
+            return GeneratedClient(e)
+        return None if client is None else GeneratedClient(client)
+
+    # Spec-generated tools: not registered at all unless a check_grant callable is supplied (default off).
+    generated.register(mcp, generated_factory, check_grant=check_grant)
 
     return mcp

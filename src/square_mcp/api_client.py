@@ -161,3 +161,54 @@ class SquareClient:
         if resp.status_code >= 400:
             code, retryable = _status_to_code(resp.status_code)
             raise SquareError(resp.status_code, code, _extract_message(resp), retryable)
+
+
+GENERATED_API_VERSION = "2026-12-16"  # Square release the generated tools were built from (spec info + Square-Version default)
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): any method, spec paths (/v2/..., /oauth2/...), body only.
+
+    GET is retried on 429/5xx like SquareClient.get; other methods are retried on 429 only (not processed).
+    Errors are raised as SquareError (status_code set) and mapped to the shared error envelope.
+    """
+
+    def __init__(self, client: "SquareClient | SquareError") -> None:
+        self._client = client
+
+    async def request(
+        self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any
+    ) -> Any:
+        if isinstance(self._client, SquareError):  # e.g. invalid X-Square-Environment: surfaces as invalid_argument
+            raise self._client
+        if not path.startswith("/"):
+            raise SquareError(400, "invalid_argument", "Invalid path", False)
+        c = self._client
+        origin = c._base_url[: -len("/v2")] if c._base_url.endswith("/v2") else c._base_url
+        hdrs = {**(headers or {}), **c._headers(), "Square-Version": GENERATED_API_VERSION}
+        query = c._clean_params(params)
+        start = time.monotonic()
+        attempt = 0
+        while True:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(_READ_TIMEOUT, connect=_CONNECT_TIMEOUT)
+                ) as http:
+                    resp = await http.request(method, f"{origin}{path}", headers=hdrs, params=query or None, json=json_body)
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                raise SquareError(0, "upstream_error", str(exc), method == "GET") from exc
+            retry = resp.status_code == 429 or (method == "GET" and resp.status_code >= 500)
+            if retry:
+                delay = c._retry_delay(resp, attempt)
+                if attempt >= _MAX_RETRY_ATTEMPTS or time.monotonic() - start + delay > _MAX_TOTAL_SECONDS:
+                    c._raise_for_status(resp)
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            c._raise_for_status(resp)
+            if resp.status_code == 204 or not resp.content:
+                return None
+            try:
+                return resp.json()
+            except ValueError:
+                return resp.text[:20000]
