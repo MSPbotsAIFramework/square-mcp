@@ -4,7 +4,7 @@ from collections.abc import Callable
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from ..api_client import SquareClient
+from ..api_client import SquareClient, SquareError
 from ._common import dumps, run_tool
 
 
@@ -48,6 +48,9 @@ def register(mcp: FastMCP, client_factory: Callable[[], SquareClient | None]) ->
             if reason is not None:
                 body["reason"] = reason
             result = await client.post("/refunds", json_body=body, idempotency_key=key)
-            return dumps(_trim_refund(result.get("refund", {})))
+            refund = (result or {}).get("refund") if isinstance(result, dict) else None
+            if not isinstance(refund, dict) or not refund.get("id"):
+                raise SquareError(200, "upstream_error", "Square answered without the refund.", False)
+            return dumps(_trim_refund(refund))
 
-        return await run_tool(client_factory, _call)
+        return await run_tool(client_factory, _call, write=True)

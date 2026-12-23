@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import binascii
+import json
 import time
 from typing import Any
 
@@ -16,6 +19,7 @@ _MAX_TOTAL_SECONDS = 100.0
 _BACKOFF_BASE_SECONDS = 0.5
 _BACKOFF_CAP_SECONDS = 10.0
 
+_MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 _CONNECT_TIMEOUT = 5.0
 _READ_TIMEOUT = 30.0
 
@@ -146,7 +150,14 @@ class SquareClient:
             raise SquareError(0, "upstream_error", str(exc), True) from exc
 
         self._raise_for_status(resp)
-        return resp.json() if resp.status_code != 204 else None
+        if 300 <= resp.status_code < 400:
+            raise SquareError(resp.status_code, "upstream_error", "Square answered with a redirect.", False)
+        if resp.status_code == 204:
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            raise SquareError(resp.status_code, "upstream_error", "Square answered with a non-JSON body.", False) from None
 
     def _retry_delay(self, resp: httpx.Response, attempt: int) -> float:
         retry_after = resp.headers.get("Retry-After")
@@ -169,15 +180,34 @@ GENERATED_API_VERSION = "2026-12-16"  # Square release the generated tools were 
 class GeneratedClient:
     """Adapter for spec-generated tools (tools/generated.py): any method, spec paths (/v2/..., /oauth2/...), body only.
 
-    GET is retried on 429/5xx like SquareClient.get; other methods are retried on 429 only (not processed).
-    Errors are raised as SquareError (status_code set) and mapped to the shared error envelope.
+    A read (GET, or a POST marked read=True) is retried on 429/5xx like SquareClient.get. A change is sent exactly once:
+    never retried, redirects are not followed, and anything that is not a clean JSON answer is raised so the caller can
+    say the outcome is unknown. Errors are raised as SquareError (status_code set).
     """
 
     def __init__(self, client: "SquareClient | SquareError") -> None:
         self._client = client
 
+    @staticmethod
+    def _multipart(body: Any) -> tuple[dict, list]:
+        """{request: {...}, file_base64, file_name, content_type} -> (form data, files) for a Square upload."""
+        if not isinstance(body, dict) or not isinstance(body.get("request"), dict):
+            raise SquareError(400, "invalid_argument", "body must be an object with request (object), file_base64, file_name and content_type.", False)
+        for k in ("file_base64", "file_name", "content_type"):
+            if not isinstance(body.get(k), str) or not body[k]:
+                raise SquareError(400, "invalid_argument", f"body.{k} is required (string).", False)
+        try:
+            raw = base64.b64decode(body["file_base64"], validate=True)
+        except (ValueError, binascii.Error):
+            raise SquareError(400, "invalid_argument", "body.file_base64 is not valid base64.", False) from None
+        if len(raw) > _MAX_UPLOAD_BYTES:
+            raise SquareError(400, "invalid_argument", "The file is larger than 15 MB.", False)
+        data = {"request": json.dumps(body["request"])}
+        return data, [("image_file", (body["file_name"], raw, body["content_type"]))]
+
     async def request(
-        self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any
+        self, method: str, path: str, *, params=None, json_body=None, headers=None, multipart_body=None, read: bool = False,
+        **_unused: Any,
     ) -> Any:
         if isinstance(self._client, SquareError):  # e.g. invalid X-Square-Environment: surfaces as invalid_argument
             raise self._client
@@ -186,19 +216,24 @@ class GeneratedClient:
         c = self._client
         origin = c._base_url[: -len("/v2")] if c._base_url.endswith("/v2") else c._base_url
         hdrs = {**(headers or {}), **c._headers(), "Square-Version": GENERATED_API_VERSION}
+        files = data = None
+        if multipart_body is not None:
+            data, files = self._multipart(multipart_body)
+            hdrs.pop("Content-Type", None)  # httpx sets the multipart boundary
         query = c._clean_params(params)
+        safe = method == "GET" or read
         start = time.monotonic()
         attempt = 0
         while True:
             try:
                 async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(_READ_TIMEOUT, connect=_CONNECT_TIMEOUT)
+                    timeout=httpx.Timeout(_READ_TIMEOUT, connect=_CONNECT_TIMEOUT), follow_redirects=False
                 ) as http:
-                    resp = await http.request(method, f"{origin}{path}", headers=hdrs, params=query or None, json=json_body)
-            except (httpx.TimeoutException, httpx.ConnectError) as exc:
-                raise SquareError(0, "upstream_error", str(exc), method == "GET") from exc
-            retry = resp.status_code == 429 or (method == "GET" and resp.status_code >= 500)
-            if retry:
+                    resp = await http.request(method, f"{origin}{path}", headers=hdrs, params=query or None,
+                                              json=json_body if files is None else None, data=data, files=files)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                raise SquareError(0, "upstream_error", str(exc), safe) from exc
+            if safe and (resp.status_code == 429 or resp.status_code >= 500):
                 delay = c._retry_delay(resp, attempt)
                 if attempt >= _MAX_RETRY_ATTEMPTS or time.monotonic() - start + delay > _MAX_TOTAL_SECONDS:
                     c._raise_for_status(resp)
@@ -206,9 +241,13 @@ class GeneratedClient:
                 attempt += 1
                 continue
             c._raise_for_status(resp)
+            if 300 <= resp.status_code < 400:
+                raise SquareError(resp.status_code, "upstream_error", "The vendor answered with a redirect.", False)
             if resp.status_code == 204 or not resp.content:
                 return None
             try:
                 return resp.json()
             except ValueError:
+                if not safe:
+                    raise SquareError(resp.status_code, "upstream_error", "The vendor answered with a non-JSON body.", False) from None
                 return resp.text[:20000]

@@ -79,7 +79,11 @@ def test_retry_policy(monkeypatch):
         return httpx.Response(429 if len(n) == 1 else 200, json={"v": 1})
 
     _patch(monkeypatch, h429)
-    assert asyncio.run(c.request("POST", "/v2/payments", json_body={})) == {"v": 1}
+    with pytest.raises(SquareError) as e:  # a change is sent once, even on 429
+        asyncio.run(c.request("POST", "/v2/payments", json_body={}))
+    assert e.value.status_code == 429 and len(n) == 1
+    n.clear()
+    assert asyncio.run(c.request("POST", "/v2/orders/search", json_body={}, read=True)) == {"v": 1} and len(n) == 2
 
 
 def test_environment_error_is_surfaced():
@@ -93,9 +97,7 @@ def test_generated_tools_default_off():
     off = {t.name for t in asyncio.run(create_mcp_server(s).list_tools())}
     assert not any(o["name"] in off for o in OPS)
     on = {t.name for t in asyncio.run(create_mcp_server(s, check_grant=lambda n: False).list_tools())}
-    reads = [o for o in OPS if o["cls"] == "read"]  # only plain reads are registered (generated.SERVED)
-    assert reads and all(o["name"] in on for o in reads)
-    assert not any(o["name"] in on for o in OPS if o["cls"] != "read")
+    assert all(o["name"] in on for o in OPS)  # every class is registered; the header decides who sees it
 
 
 def test_version_header_not_a_tool_param():
